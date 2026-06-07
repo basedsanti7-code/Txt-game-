@@ -1,0 +1,415 @@
+import React, { useState, useRef, useEffect } from "react";
+
+// ---------------------------------------------------------------------------
+// TAVERN TALES — The Mossy Tankard
+// A D&D-style story generator. Candlelit, smoky, full of strange regulars.
+//
+// Features:
+//  - Full control of name, class, stat modifier
+//  - HP / health track (you can get hurt and healed)
+//  - Inventory (items gained & lost through play)
+//  - NPCs with MEMORY — their mood toward you shifts with your rolls
+//  - Three generated choices each turn (or type your own)
+//  - SMART ROLLS: routine ("safe") moves just happen; risky moves roll a d20.
+//    Custom actions let YOU decide if it's risky.
+// ---------------------------------------------------------------------------
+
+const CLASSES = {
+  Fighter: { stat: "Might", color: "#b5462e", quirk: "scarred and steady", hp: 16 },
+  Rogue: { stat: "Cunning", color: "#5c7a4a", quirk: "quiet and quick-fingered", hp: 12 },
+  Wizard: { stat: "Arcana", color: "#4a6b8a", quirk: "smelling faintly of ozone", hp: 8 },
+  Bard: { stat: "Charm", color: "#a8762e", quirk: "always half-singing", hp: 11 },
+  Cleric: { stat: "Faith", color: "#9c8a4a", quirk: "muttering small prayers", hp: 13 },
+  Ranger: { stat: "Instinct", color: "#6b7a3a", quirk: "watching every exit", hp: 13 },
+};
+
+// NPC regulars of The Mossy Tankard. mood starts neutral (0), shifts -3..+3.
+const NPC_SEED = [
+  { name: "Old Gregg", role: "the barkeep", mood: 0 },
+  { name: "Sela", role: "a hooded ranger", mood: 0 },
+  { name: "Brann", role: "a drunk mercenary", mood: -1 },
+];
+
+const OPENERS = [
+  "The door of The Mossy Tankard groans shut behind you. Rain drums the shutters.",
+  "Smoke hangs thick. A lute plays something mournful as you step into the warmth.",
+  "The smell of spilled ale and old wood greets you. A dozen eyes flick up, then away.",
+  "The hearth spits and crackles. Somewhere a tankard slams a table in time to the music.",
+];
+
+const OUTCOMES = {
+  crit: ["The whole room goes quiet, then erupts in approval.", "It works better than anyone dared hope.", "Even the rats in the rafters seem impressed."],
+  good: ["It lands well enough.", "The room shifts in your favor.", "A barmaid nods, as if to say 'not bad.'"],
+  mixed: ["It half-works, the way most things here do.", "Something happens. Whether it helps is unclear.", "The candles gutter. Make of that what you will."],
+  bad: ["It does not go as planned.", "A tankard shatters somewhere. The mood sours.", "You feel the weight of unfriendly stares."],
+  fumble: ["Disaster. Magnificent, total disaster.", "The floorboards seem to reject you personally.", "A bard begins composing a song about your failure."],
+};
+
+// Choice pools. safe choices resolve narratively with no roll. risky ones roll a d20.
+const CHOICE_POOLS = [
+  { label: "Order a drink and listen to the room", kind: "safe", note: "You catch fragments of gossip — a bounty, a missing caravan, a card cheat." },
+  { label: "Buy a round for the nearest table", kind: "safe", note: "Coins clink. Goodwill spreads, however thin.", npc: +1, gold: -1 },
+  { label: "Warm yourself by the hearth", kind: "safe", note: "Heat seeps back into your bones.", hp: +2 },
+  { label: "Pick a stranger's pocket", kind: "risky", risk: "theft" },
+  { label: "Challenge the mercenary to arm-wrestle", kind: "risky", risk: "brawl" },
+  { label: "Try to charm the hooded ranger", kind: "risky", risk: "charm" },
+  { label: "Pry a loose floorboard you noticed", kind: "risky", risk: "search" },
+  { label: "Start a song to win the crowd", kind: "risky", risk: "perform" },
+  { label: "Demand the barkeep tell you about the bounty", kind: "risky", risk: "intimidate" },
+];
+
+const ITEMS = ["a tarnished silver ring", "a stranger's coin purse", "a folded map scrap", "a vial of green liquid", "a chipped dagger", "a wax-sealed letter"];
+
+function pick(a) { return a[Math.floor(Math.random() * a.length)]; }
+function sample(arr, n) {
+  const c = [...arr];
+  const out = [];
+  while (out.length < n && c.length) out.push(c.splice(Math.floor(Math.random() * c.length), 1)[0]);
+  return out;
+}
+function rollD20() { return Math.floor(Math.random() * 20) + 1; }
+function tier(total) {
+  if (total >= 25) return "crit";
+  if (total >= 18) return "good";
+  if (total >= 11) return "mixed";
+  if (total >= 5) return "bad";
+  return "fumble";
+}
+function tierColor(t) {
+  return { crit: "#3f7a3f", good: "#5c7a4a", mixed: "#8a6a2e", bad: "#a8542e", fumble: "#8a2e2e" }[t];
+}
+function moodWord(m) {
+  if (m >= 2) return "warm to you";
+  if (m === 1) return "friendly";
+  if (m === 0) return "neutral";
+  if (m === -1) return "wary";
+  return "hostile";
+}
+
+export default function TavernTales() {
+  const [stage, setStage] = useState("setup");
+  const [name, setName] = useState("");
+  const [charClass, setCharClass] = useState("Fighter");
+  const [modifier, setModifier] = useState(3);
+
+  const [hp, setHp] = useState(16);
+  const [maxHp, setMaxHp] = useState(16);
+  const [gold, setGold] = useState(5);
+  const [inventory, setInventory] = useState(["a worn coin purse", "your trusty blade"]);
+  const [npcs, setNpcs] = useState(NPC_SEED);
+
+  const [choices, setChoices] = useState([]);
+  const [custom, setCustom] = useState("");
+  const [customDialogue, setCustomDialogue] = useState("");
+  const [customRisky, setCustomRisky] = useState(false);
+
+  const [log, setLog] = useState([]);
+  const [rolling, setRolling] = useState(false);
+  const [dieFace, setDieFace] = useState(20);
+
+  const logRef = useRef(null);
+  const cls = CLASSES[charClass];
+
+  useEffect(() => {
+    if (logRef.current) logRef.current.scrollTop = logRef.current.scrollHeight;
+  }, [log, choices]);
+
+  function refreshChoices() {
+    setChoices(sample(CHOICE_POOLS, 3));
+  }
+
+  function beginTale() {
+    if (!name.trim()) return;
+    const startHp = cls.hp;
+    setHp(startHp);
+    setMaxHp(startHp);
+    setNpcs(NPC_SEED.map((n) => ({ ...n })));
+    setLog([
+      {
+        type: "narrator",
+        text: pick(OPENERS) + " A " + cls.quirk + " figure has arrived — " + name.trim() + ", " + charClass.toLowerCase() + ". Old Gregg eyes you from behind the bar. \u201cWe don't get many of your sort,\u201d he grunts. \u201cSit. Or don't.\u201d",
+      },
+    ]);
+    refreshChoices();
+    setStage("play");
+  }
+
+  function adjustNpc(delta) {
+    setNpcs((list) => {
+      const i = Math.floor(Math.random() * list.length);
+      return list.map((n, idx) =>
+        idx === i ? { ...n, mood: Math.max(-3, Math.min(3, n.mood + delta)) } : n
+      );
+    });
+  }
+
+  // SAFE choice: resolve immediately, no roll.
+  function resolveSafe(choice) {
+    let note = choice.note || "It passes without incident.";
+    if (choice.hp) {
+      setHp((h) => Math.min(maxHp, h + choice.hp));
+      note += " (+" + choice.hp + " HP)";
+    }
+    if (choice.gold) setGold((g) => Math.max(0, g + choice.gold));
+    if (choice.npc) adjustNpc(choice.npc);
+    setLog((l) => [...l, { type: "turn", action: choice.label, safe: true, outcome: note }]);
+    refreshChoices();
+  }
+
+  // RISKY choice or risky custom: roll the d20.
+  function resolveRisky(label, dialogue, riskType) {
+    setRolling(true);
+    let ticks = 0;
+    const spin = setInterval(() => {
+      setDieFace(rollD20());
+      if (++ticks > 12) {
+        clearInterval(spin);
+        const raw = rollD20();
+        const total = raw + modifier;
+        const t = tier(total);
+        setDieFace(raw);
+
+        let outcome = pick(OUTCOMES[t]);
+        let effectNote = "";
+
+        if (t === "fumble") {
+          const dmg = 3;
+          setHp((h) => Math.max(0, h - dmg));
+          adjustNpc(-2);
+          effectNote = " You take " + dmg + " damage and the room turns colder toward you.";
+        } else if (t === "bad") {
+          const dmg = 1;
+          setHp((h) => Math.max(0, h - dmg));
+          adjustNpc(-1);
+          effectNote = " You take " + dmg + " damage.";
+        } else if (t === "good") {
+          adjustNpc(+1);
+          if (riskType === "theft" || riskType === "search") {
+            const found = pick(ITEMS);
+            setInventory((inv) => [...inv, found]);
+            effectNote = " You come away with " + found + ".";
+          }
+        } else if (t === "crit") {
+          adjustNpc(+2);
+          const found = pick(ITEMS);
+          setInventory((inv) => [...inv, found]);
+          setGold((g) => g + 2);
+          effectNote = " You gain " + found + " and 2 gold, and the room loves you for it.";
+        }
+
+        setLog((l) => [
+          ...l,
+          { type: "turn", action: label, dialogue: dialogue || "", raw, modifier, total, tier: t, outcome: outcome + effectNote },
+        ]);
+        setRolling(false);
+        refreshChoices();
+      }
+    }, 70);
+  }
+
+  function pickChoice(choice) {
+    if (rolling) return;
+    if (choice.kind === "safe") resolveSafe(choice);
+    else resolveRisky(choice.label, "", choice.risk);
+  }
+
+  function submitCustom() {
+    if (rolling) return;
+    if (!custom.trim() && !customDialogue.trim()) return;
+    const label = custom.trim() || "(says something)";
+    if (customRisky) {
+      resolveRisky(label, customDialogue.trim(), "custom");
+    } else {
+      setLog((l) => [
+        ...l,
+        { type: "turn", action: custom.trim(), dialogue: customDialogue.trim(), safe: true, outcome: "It unfolds quietly, the way unremarkable things do." },
+      ]);
+      refreshChoices();
+    }
+    setCustom("");
+    setCustomDialogue("");
+    setCustomRisky(false);
+  }
+
+  const dead = hp <= 0;
+
+  return (
+    <div style={styles.shell}>
+      <style>{css}</style>
+      <div style={styles.vignette} />
+
+      <header style={styles.header}>
+        <span style={styles.signSmall}>welcome to</span>
+        <h1 style={styles.title}>The Mossy Tankard</h1>
+        <span style={styles.signSmall}>· tales spun nightly ·</span>
+      </header>
+
+      {stage === "setup" && (
+        <section style={styles.panel} className="rise">
+          <h2 style={styles.panelHead}>Name your wanderer</h2>
+          <label style={styles.label}>Character name</label>
+          <input style={styles.input} value={name} onChange={(e) => setName(e.target.value)} placeholder="e.g. Bryn Ashgrove" onKeyDown={(e) => e.key === "Enter" && beginTale()} />
+
+          <label style={styles.label}>Class</label>
+          <div style={styles.classGrid}>
+            {Object.entries(CLASSES).map(([key, c]) => (
+              <button key={key} onClick={() => setCharClass(key)} style={{ ...styles.classChip, borderColor: charClass === key ? c.color : "transparent", background: charClass === key ? c.color + "22" : "rgba(0,0,0,0.18)" }}>
+                <span style={{ ...styles.classDot, background: c.color }} />
+                {key}
+                <small style={styles.classStat}>{c.stat} · {c.hp}hp</small>
+              </button>
+            ))}
+          </div>
+
+          <label style={styles.label}>{cls.stat} modifier: <strong>+{modifier}</strong></label>
+          <input type="range" min="0" max="8" value={modifier} onChange={(e) => setModifier(Number(e.target.value))} style={styles.range} />
+
+          <button style={{ ...styles.bigBtn, opacity: name.trim() ? 1 : 0.4 }} onClick={beginTale} disabled={!name.trim()}>Push open the door →</button>
+        </section>
+      )}
+
+      {stage === "play" && (
+        <section style={styles.playWrap} className="rise">
+          <div style={styles.statusBar}>
+            <div style={styles.statusTop}>
+              <span style={{ ...styles.charDot, background: cls.color }} />
+              <strong>{name}</strong>
+              <span style={styles.charSub}>{charClass} · +{modifier}</span>
+              <button style={styles.resetBtn} onClick={() => setStage("setup")}>new tale</button>
+            </div>
+            <div style={styles.hpRow}>
+              <span style={styles.hpLabel}>HP</span>
+              <div style={styles.hpTrack}>
+                <div style={{ ...styles.hpFill, width: Math.max(0, (hp / maxHp) * 100) + "%", background: hp / maxHp > 0.5 ? "#5c7a4a" : hp / maxHp > 0.25 ? "#a8762e" : "#8a2e2e" }} />
+              </div>
+              <span style={styles.hpNum}>{hp}/{maxHp}</span>
+              <span style={styles.goldChip}>⟡ {gold}g</span>
+            </div>
+            <div style={styles.metaRow}>
+              <div style={styles.metaCol}>
+                <span style={styles.metaHead}>Pack</span>
+                <span style={styles.metaText}>{inventory.join(", ")}</span>
+              </div>
+              <div style={styles.metaCol}>
+                <span style={styles.metaHead}>Regulars</span>
+                <span style={styles.metaText}>{npcs.map((n) => n.name + " (" + moodWord(n.mood) + ")").join(" · ")}</span>
+              </div>
+            </div>
+          </div>
+
+          <div style={styles.log} ref={logRef}>
+            {log.map((e, i) =>
+              e.type === "narrator" ? (
+                <p key={i} style={styles.narrator}>{e.text}</p>
+              ) : (
+                <div key={i} style={styles.turnCard} className="rise">
+                  {e.action && <p style={styles.actionLine}><span style={styles.tag}>does</span> {e.action}</p>}
+                  {e.dialogue && <p style={styles.dialogueLine}><span style={styles.tagAlt}>says</span> &ldquo;{e.dialogue}&rdquo;</p>}
+                  <div style={styles.rollRow}>
+                    {e.safe ? (
+                      <span style={{ ...styles.rollPill, background: "#3a2c1c" }}>no roll</span>
+                    ) : (
+                      <span style={{ ...styles.rollPill, background: tierColor(e.tier) }}>d20 {e.raw} +{e.modifier} = {e.total}</span>
+                    )}
+                    <span style={styles.outcome}>{e.outcome}</span>
+                  </div>
+                </div>
+              )
+            )}
+          </div>
+
+          {dead ? (
+            <div style={styles.deadBox}>
+              <p style={styles.deadText}>Your tale ends here, on the sawdust floor of The Mossy Tankard. Old Gregg pours one out — then charges you for it.</p>
+              <button style={styles.bigBtn} onClick={() => setStage("setup")}>Spin a new tale →</button>
+            </div>
+          ) : (
+            <div style={styles.actionDock}>
+              <div style={styles.dieMini} className={rolling ? "shaking" : ""}>{dieFace}</div>
+              <div style={styles.choiceCol}>
+                <span style={styles.dockHead}>What do you do?</span>
+                {choices.map((c, i) => (
+                  <button key={i} style={styles.choiceBtn} onClick={() => pickChoice(c)} disabled={rolling}>
+                    <span style={{ ...styles.kindTag, background: c.kind === "risky" ? "#8a2e2e" : "#3f7a3f" }}>{c.kind === "risky" ? "roll" : "safe"}</span>
+                    {c.label}
+                  </button>
+                ))}
+
+                <div style={styles.customWrap}>
+                  <input style={styles.dockInput} placeholder="…or do your own thing" value={custom} onChange={(e) => setCustom(e.target.value)} />
+                  <input style={styles.dockInput} placeholder="…and say something (optional)" value={customDialogue} onChange={(e) => setCustomDialogue(e.target.value)} onKeyDown={(e) => e.key === "Enter" && submitCustom()} />
+                  <div style={styles.customRow}>
+                    <label style={styles.riskToggle}>
+                      <input type="checkbox" checked={customRisky} onChange={(e) => setCustomRisky(e.target.checked)} />
+                      risky (roll the dice)
+                    </label>
+                    <button style={styles.goBtn} onClick={submitCustom} disabled={rolling}>{rolling ? "…" : "Go"}</button>
+                  </div>
+                </div>
+              </div>
+            </div>
+          )}
+        </section>
+      )}
+    </div>
+  );
+}
+
+const styles = {
+  shell: { position: "relative", minHeight: "100vh", width: "100%", background: "radial-gradient(circle at 50% 0%, #2a1f16 0%, #1a120c 55%, #0d0907 100%)", color: "#e8d9be", fontFamily: "'Crimson Text', Georgia, serif", padding: "20px 14px 36px", boxSizing: "border-box", overflowX: "hidden" },
+  vignette: { position: "fixed", inset: 0, pointerEvents: "none", boxShadow: "inset 0 0 220px 60px rgba(0,0,0,0.85)", zIndex: 1 },
+  header: { textAlign: "center", marginBottom: 18, position: "relative", zIndex: 2 },
+  signSmall: { display: "block", letterSpacing: "0.32em", textTransform: "uppercase", fontSize: 10, color: "#a8895f" },
+  title: { fontFamily: "'Cinzel Decorative', 'Cinzel', serif", fontSize: "clamp(26px, 6.5vw, 48px)", margin: "4px 0", color: "#e9c879", textShadow: "0 2px 0 #000, 0 0 24px rgba(233,200,121,0.25)", fontWeight: 700 },
+  panel: { position: "relative", zIndex: 2, maxWidth: 480, margin: "0 auto", background: "rgba(30,21,14,0.85)", border: "1px solid #4a3825", borderRadius: 14, padding: 24, boxShadow: "0 24px 60px rgba(0,0,0,0.6)" },
+  panelHead: { fontFamily: "'Cinzel', serif", fontSize: 21, margin: "0 0 16px", color: "#e9c879" },
+  label: { display: "block", fontSize: 12, letterSpacing: "0.08em", textTransform: "uppercase", color: "#a8895f", margin: "14px 0 6px" },
+  input: { width: "100%", boxSizing: "border-box", background: "rgba(0,0,0,0.3)", border: "1px solid #4a3825", borderRadius: 8, padding: "11px 13px", color: "#f0e4cc", fontFamily: "'Crimson Text', serif", fontSize: 16, outline: "none" },
+  classGrid: { display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8 },
+  classChip: { display: "flex", alignItems: "center", gap: 8, padding: "9px 11px", border: "2px solid transparent", borderRadius: 8, color: "#e8d9be", fontFamily: "'Cinzel', serif", fontSize: 13, cursor: "pointer", transition: "all 0.18s" },
+  classDot: { width: 9, height: 9, borderRadius: "50%", flexShrink: 0 },
+  classStat: { marginLeft: "auto", color: "#a8895f", fontSize: 10 },
+  range: { width: "100%", accentColor: "#c4923a" },
+  bigBtn: { marginTop: 22, width: "100%", padding: "13px", background: "linear-gradient(180deg, #c4923a, #9c6f24)", border: "1px solid #e9c879", borderRadius: 10, color: "#1a120c", fontFamily: "'Cinzel', serif", fontWeight: 700, fontSize: 15, letterSpacing: "0.04em", cursor: "pointer", boxShadow: "0 8px 24px rgba(0,0,0,0.5)" },
+  playWrap: { position: "relative", zIndex: 2, maxWidth: 660, margin: "0 auto", display: "flex", flexDirection: "column", height: "calc(100vh - 110px)" },
+  statusBar: { background: "rgba(0,0,0,0.32)", border: "1px solid #4a3825", borderRadius: 10, padding: "10px 12px", marginBottom: 10 },
+  statusTop: { display: "flex", alignItems: "center", gap: 9, fontFamily: "'Cinzel', serif", fontSize: 14 },
+  charDot: { width: 11, height: 11, borderRadius: "50%" },
+  charSub: { color: "#a8895f", fontSize: 12 },
+  resetBtn: { marginLeft: "auto", background: "transparent", border: "1px solid #4a3825", color: "#a8895f", borderRadius: 6, padding: "3px 9px", cursor: "pointer", fontSize: 11, fontFamily: "'Cinzel', serif" },
+  hpRow: { display: "flex", alignItems: "center", gap: 8, marginTop: 9 },
+  hpLabel: { fontFamily: "'Cinzel', serif", fontSize: 11, color: "#a8895f", letterSpacing: "0.1em" },
+  hpTrack: { flex: 1, height: 9, background: "rgba(0,0,0,0.5)", borderRadius: 5, overflow: "hidden", border: "1px solid #3a2c1c" },
+  hpFill: { height: "100%", transition: "width 0.4s, background 0.4s" },
+  hpNum: { fontFamily: "'Cinzel', serif", fontSize: 12, color: "#e8d9be" },
+  goldChip: { fontFamily: "'Cinzel', serif", fontSize: 12, color: "#e9c879" },
+  metaRow: { display: "flex", gap: 14, marginTop: 9, flexWrap: "wrap" },
+  metaCol: { flex: 1, minWidth: 160 },
+  metaHead: { display: "block", fontSize: 10, letterSpacing: "0.14em", textTransform: "uppercase", color: "#8a7355", marginBottom: 2 },
+  metaText: { fontSize: 13, color: "#c8b790", fontStyle: "italic", lineHeight: 1.4 },
+  log: { flex: 1, overflowY: "auto", padding: "4px 4px 4px 0", display: "flex", flexDirection: "column", gap: 12 },
+  narrator: { fontStyle: "italic", fontSize: 17, lineHeight: 1.55, color: "#d8c7a4", margin: 0, padding: "6px 4px 6px 14px", borderLeft: "2px solid #4a3825" },
+  turnCard: { background: "rgba(30,21,14,0.7)", border: "1px solid #3a2c1c", borderRadius: 10, padding: "11px 15px" },
+  actionLine: { margin: "0 0 6px", fontSize: 16, lineHeight: 1.5 },
+  dialogueLine: { margin: "0 0 9px", fontSize: 16, lineHeight: 1.5, color: "#e9c879", fontStyle: "italic" },
+  tag: { display: "inline-block", fontSize: 9, letterSpacing: "0.12em", textTransform: "uppercase", background: "#5c7a4a", color: "#0d0907", padding: "2px 7px", borderRadius: 4, marginRight: 8, fontFamily: "'Cinzel', serif", verticalAlign: "middle" },
+  tagAlt: { display: "inline-block", fontSize: 9, letterSpacing: "0.12em", textTransform: "uppercase", background: "#a8762e", color: "#0d0907", padding: "2px 7px", borderRadius: 4, marginRight: 8, fontFamily: "'Cinzel', serif", verticalAlign: "middle" },
+  rollRow: { display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap", borderTop: "1px dashed #3a2c1c", paddingTop: 9 },
+  rollPill: { fontFamily: "'Cinzel', serif", fontSize: 11, fontWeight: 700, color: "#f0e4cc", padding: "3px 10px", borderRadius: 20 },
+  outcome: { fontStyle: "italic", color: "#d8c7a4", fontSize: 14, flex: 1, minWidth: 180 },
+  actionDock: { display: "flex", gap: 10, marginTop: 10, padding: 10, background: "rgba(0,0,0,0.35)", border: "1px solid #4a3825", borderRadius: 12 },
+  dieMini: { width: 46, flexShrink: 0, display: "flex", alignItems: "center", justifyContent: "center", fontFamily: "'Cinzel', serif", fontWeight: 700, fontSize: 19, color: "#1a120c", background: "linear-gradient(135deg, #e9c879, #c4923a)", borderRadius: 10, clipPath: "polygon(50% 0%, 95% 25%, 95% 75%, 50% 100%, 5% 75%, 5% 25%)", alignSelf: "flex-start", height: 52 },
+  choiceCol: { flex: 1, display: "flex", flexDirection: "column", gap: 7 },
+  dockHead: { fontFamily: "'Cinzel', serif", fontSize: 13, color: "#a8895f", letterSpacing: "0.06em" },
+  choiceBtn: { display: "flex", alignItems: "center", gap: 8, textAlign: "left", background: "rgba(30,21,14,0.8)", border: "1px solid #4a3825", borderRadius: 8, padding: "9px 11px", color: "#e8d9be", fontFamily: "'Crimson Text', serif", fontSize: 15, cursor: "pointer", transition: "border-color 0.15s, background 0.15s" },
+  kindTag: { fontSize: 9, letterSpacing: "0.1em", textTransform: "uppercase", color: "#0d0907", padding: "2px 6px", borderRadius: 4, fontFamily: "'Cinzel', serif", flexShrink: 0 },
+  customWrap: { marginTop: 4, display: "flex", flexDirection: "column", gap: 6, borderTop: "1px dashed #3a2c1c", paddingTop: 8 },
+  dockInput: { width: "100%", boxSizing: "border-box", background: "rgba(0,0,0,0.3)", border: "1px solid #4a3825", borderRadius: 8, padding: "8px 11px", color: "#f0e4cc", fontFamily: "'Crimson Text', serif", fontSize: 14, outline: "none" },
+  customRow: { display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 },
+  riskToggle: { display: "flex", alignItems: "center", gap: 6, fontSize: 12, color: "#a8895f", fontFamily: "'Cinzel', serif", cursor: "pointer" },
+  goBtn: { padding: "7px 20px", background: "linear-gradient(180deg, #c4923a, #9c6f24)", border: "1px solid #e9c879", borderRadius: 8, color: "#1a120c", fontFamily: "'Cinzel', serif", fontWeight: 700, fontSize: 14, cursor: "pointer" },
+  deadBox: { marginTop: 12, padding: 18, background: "rgba(40,15,15,0.6)", border: "1px solid #8a2e2e", borderRadius: 12, textAlign: "center" },
+  deadText: { fontStyle: "italic", fontSize: 16, color: "#d8b7a4", margin: "0 0 6px", lineHeight: 1.5 },
+};
+
+const css = "@import url('https://fonts.googleapis.com/css2?family=Cinzel:wght@400;700&family=Cinzel+Decorative:wght@700&family=Crimson+Text:ital,wght@0,400;0,600;1,400&display=swap');\n* { -webkit-tap-highlight-color: transparent; }\n.rise { animation: rise 0.5s cubic-bezier(.2,.7,.3,1) both; }\n@keyframes rise { from { opacity: 0; transform: translateY(12px); } to { opacity: 1; transform: none; } }\n.shaking { animation: shake 0.12s linear infinite; }\n@keyframes shake { 0% { transform: rotate(-12deg) scale(1.05); } 50% { transform: rotate(12deg) scale(0.95); } 100% { transform: rotate(-8deg) scale(1.05); } }\ninput::placeholder { color: #8a7355; }\nbutton:hover:not(:disabled) { border-color: #c4923a !important; }";
